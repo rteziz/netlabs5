@@ -48,37 +48,41 @@ func (s *server) resolve(c *client, host string) {
 	}
 	c.id = id
 	c.state = resolving
-	s.queries[id] = &query{c: c, name: name, packet: packet, pending: true, attempts: 1, deadline: time.Now().Add(dnsTimeout)}
+	c.deadline = time.Time{} // Срок ожидания DNS хранится у запроса.
+	s.queries[id] = &query{c: c, name: name, packet: packet, pending: true, deadline: time.Now().Add(dnsTimeout)}
 }
 func (s *server) timers(now time.Time) (int, bool) {
 	wait := -1
 	write := false
 	for id, q := range s.queries {
 		if !now.Before(q.deadline) {
-			if q.attempts == maxDNSAttempts {
+			if q.pending || q.attempts >= maxDNSAttempts {
 				q.c.fail(replyHostUnreachable)
 				delete(s.queries, id)
 				continue
 			}
-			q.attempts++
 			q.pending = true
 			q.deadline = now.Add(dnsTimeout)
 		}
-		ms := int((q.deadline.Sub(now) + time.Millisecond - 1) / time.Millisecond)
-		if wait < 0 || ms < wait {
-			wait = ms
-		}
+		wait = pollTimeout(wait, q.deadline.Sub(now))
 		write = write || q.pending
 	}
 	return wait, write
 }
 func (s *server) sendQueries() {
-	for _, q := range s.queries {
+	for id, q := range s.queries {
 		if q.pending {
 			_, e := unix.Write(s.dns, q.packet)
 			if transient(e) {
 				return
 			}
+			if e != nil {
+				q.c.fail(replyHostUnreachable)
+				delete(s.queries, id)
+				continue
+			}
+			q.attempts++
+			q.deadline = time.Now().Add(dnsTimeout)
 			q.pending = false
 		}
 	}

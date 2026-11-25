@@ -15,7 +15,13 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const acceptRetryDelay = 250 * time.Millisecond
+const (
+	acceptRetryDelay = 250 * time.Millisecond
+	handshakeTimeout = 15 * time.Second
+	connectTimeout   = 30 * time.Second
+	replyTimeout     = 5 * time.Second
+	relayIdleTimeout = 15 * time.Minute
+)
 
 const limit = 64 * 1024
 
@@ -76,6 +82,7 @@ const (
 )
 
 type client struct {
+	deadline                     time.Time
 	remoteAddr                   netip.AddrPort
 	fd, peer, port               int
 	state                        phase
@@ -126,9 +133,14 @@ func (s *server) drop(c *client) {
 		_ = unix.Close(c.peer)
 	}
 }
+func (c *client) startClosing() {
+	c.state = closing
+	c.deadline = time.Now().Add(replyTimeout)
+}
+
 func (c *client) fail(code byte) {
 	c.down = append(c.down, socksVersion, code, socksReserved, addressIPv4, 0, 0, 0, 0, 0, 0)
-	c.state = closing
+	c.startClosing()
 }
 func (s *server) connect(c *client, ip [ipv4AddressSize]byte) {
 	fd, e := socket(unix.SOCK_STREAM)
@@ -138,6 +150,7 @@ func (s *server) connect(c *client, ip [ipv4AddressSize]byte) {
 	}
 	c.peer = fd
 	e = unix.Connect(fd, &unix.SockaddrInet4{Addr: ip, Port: c.port})
+	c.deadline = time.Now().Add(connectTimeout)
 	c.state = connecting
 	if e == nil {
 		s.connected(c)
@@ -167,6 +180,7 @@ func (s *server) connected(c *client) {
 	c.down = append(c.down, socksVersion, replySucceeded, socksReserved, addressIPv4)
 	c.down = append(c.down, v.Addr[:]...)
 	c.down = binary.BigEndian.AppendUint16(c.down, uint16(v.Port))
+	c.deadline = time.Now().Add(relayIdleTimeout)
 	c.state = relay
 	s.finishRelay(c)
 }
@@ -182,7 +196,7 @@ func (s *server) parse(c *client) {
 		}
 		if b[versionOffset] != socksVersion || !bytes.Contains(b[greetingMethodsOffset:n], []byte{authNoAuthentication}) {
 			c.down = append(c.down, socksVersion, authNoAcceptableMethods)
-			c.state = closing
+			c.startClosing()
 			return
 		}
 		c.down = append(c.down, socksVersion, authNoAuthentication)
@@ -248,14 +262,17 @@ func (s *server) io(c *client, peer bool, events int16) {
 			return
 		}
 	}
-	if events&unix.POLLOUT != 0 && len(*out) > 0 {
+	if events&(unix.POLLOUT|unix.POLLHUP) != 0 && len(*out) > 0 {
 		n, e := unix.Write(fd, *out)
-		if e != nil && !transient(e) {
+		if e != nil && (!transient(e) || (e == unix.EAGAIN && events&unix.POLLHUP != 0)) {
 			s.drop(c)
 			return
 		}
 		if n > 0 {
 			*out = (*out)[n:]
+			if c.state == relay {
+				c.deadline = time.Now().Add(relayIdleTimeout)
+			}
 		}
 	}
 	if events&(unix.POLLIN|unix.POLLHUP) != 0 && !*end && c.state != closing && len(*in) < limit {
@@ -266,6 +283,9 @@ func (s *server) io(c *client, peer bool, events int16) {
 		}
 		if n > 0 {
 			*in = append(*in, s.scratch[:n]...)
+			if c.state == relay {
+				c.deadline = time.Now().Add(relayIdleTimeout)
+			}
 			if !peer {
 				s.parse(c)
 			}
@@ -278,7 +298,7 @@ func (s *server) io(c *client, peer bool, events int16) {
 		return
 	}
 	if c.eof && c.state <= request {
-		c.state = closing
+		c.startClosing()
 	}
 	if c.state == closing && len(c.down) == 0 {
 		s.drop(c)
@@ -322,6 +342,28 @@ func interest(read, write bool) int16 {
 	}
 	return v
 }
+
+// expireSession returns true when the session has been removed.
+func (s *server) expireSession(c *client, now time.Time) bool {
+	if c.deadline.IsZero() || now.Before(c.deadline) {
+		return false
+	}
+	if c.state == connecting {
+		c.fail(replyHostUnreachable)
+		return false
+	}
+	s.drop(c)
+	return true
+}
+
+func pollTimeout(wait int, remaining time.Duration) int {
+	ms := int((remaining + time.Millisecond - 1) / time.Millisecond)
+	if wait < 0 || ms < wait {
+		return ms
+	}
+	return wait
+}
+
 func (s *server) loop() error {
 	type endpoint struct {
 		c    *client
@@ -334,10 +376,7 @@ func (s *server) loop() error {
 		listener := s.listener
 		if remaining := retryAcceptAt.Sub(now); remaining > 0 {
 			listener = -1 // poll игнорирует отрицательный дескриптор.
-			retryMS := int((remaining + time.Millisecond - 1) / time.Millisecond)
-			if timeout < 0 || retryMS < timeout {
-				timeout = retryMS
-			}
+			timeout = pollTimeout(timeout, remaining)
 		}
 		fds := []unix.PollFd{{Fd: int32(listener), Events: unix.POLLIN}, {Fd: int32(s.dns), Events: interest(true, wantWrite)}}
 		ends := []endpoint{}
@@ -348,6 +387,12 @@ func (s *server) loop() error {
 			}
 		}
 		for _, c := range s.clients {
+			if s.expireSession(c, now) {
+				continue
+			}
+			if !c.deadline.IsZero() {
+				timeout = pollTimeout(timeout, c.deadline.Sub(now))
+			}
 			add(c.fd, c, false, interest(!c.eof && c.state != closing && len(c.up) < limit, len(c.down) > 0))
 			add(c.peer, c, true, interest(c.state == relay && !c.peerEOF && len(c.down) < limit, c.state == connecting || c.state == relay && len(c.up) > 0))
 		}
@@ -363,7 +408,7 @@ func (s *server) loop() error {
 			if e == nil {
 				if unix.SetNonblock(fd, true) == nil {
 					addr := remote.(*unix.SockaddrInet4)
-					c := &client{fd: fd, peer: -1, remoteAddr: netip.AddrPortFrom(netip.AddrFrom4(addr.Addr), uint16(addr.Port))}
+					c := &client{fd: fd, peer: -1, deadline: time.Now().Add(handshakeTimeout), remoteAddr: netip.AddrPortFrom(netip.AddrFrom4(addr.Addr), uint16(addr.Port))}
 					s.clients[fd] = c
 					s.logClient(c, "подключился")
 				} else {
