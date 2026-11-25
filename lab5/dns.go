@@ -126,7 +126,7 @@ func (s *server) answer() {
 	key := strings.ToLower(q.name.String())
 	for key != "" {
 		if ip, ok := ips[key]; ok {
-			q.c.connect(ip)
+			s.connect(q.c, ip)
 			return
 		}
 		next := aliases[key]
