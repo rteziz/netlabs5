@@ -1,6 +1,7 @@
 package main
 
 import (
+	"container/list"
 	"math/rand/v2"
 	"strings"
 	"time"
@@ -10,6 +11,7 @@ import (
 )
 
 const (
+	dnsSendBatch                     = 16
 	dnsTimeout                       = 2 * time.Second
 	defaultDNSPort                   = 53
 	maxDNSAttempts                   = 3
@@ -18,12 +20,12 @@ const (
 )
 
 type query struct {
-	c        *client
-	name     dnsmessage.Name
-	packet   []byte
-	attempts int
-	pending  bool
-	deadline time.Time
+	c             *client
+	name          dnsmessage.Name
+	packet        []byte
+	attempts      int
+	queued, timer *list.Element
+	deadline      time.Time
 }
 
 func (s *server) resolve(c *client, host string) {
@@ -49,42 +51,69 @@ func (s *server) resolve(c *client, host string) {
 	c.id = id
 	c.state = resolving
 	c.deadline = time.Time{} // Срок ожидания DNS хранится у запроса.
-	s.queries[id] = &query{c: c, name: name, packet: packet, pending: true, deadline: time.Now().Add(dnsTimeout)}
+	q := &query{c: c, name: name, packet: packet}
+	s.queries[id] = q
+	q.queued = s.dnsQueue.PushBack(q)
+	q.timer = s.dnsTimers.PushBack(q)
+	q.deadline = time.Now().Add(dnsTimeout)
 }
+
+func (s *server) removeQuery(id uint16) {
+	q := s.queries[id]
+	if q.queued != nil {
+		s.dnsQueue.Remove(q.queued)
+	}
+	s.dnsTimers.Remove(q.timer)
+	delete(s.queries, id)
+}
+
+func (s *server) failQuery(q *query) {
+	s.removeQuery(q.c.id)
+	q.c.fail(replyHostUnreachable)
+	s.refresh(q.c)
+}
+
 func (s *server) timers(now time.Time) (int, bool) {
 	wait := -1
-	write := false
-	for id, q := range s.queries {
-		if !now.Before(q.deadline) {
-			if q.pending || q.attempts >= maxDNSAttempts {
-				q.c.fail(replyHostUnreachable)
-				delete(s.queries, id)
-				continue
-			}
-			q.pending = true
-			q.deadline = now.Add(dnsTimeout)
+	// Интервал у всех DNS-таймеров одинаков, новый срок всегда в конце.
+	for front := s.dnsTimers.Front(); front != nil; front = s.dnsTimers.Front() {
+		q := front.Value.(*query)
+		if now.Before(q.deadline) {
+			wait = pollTimeout(wait, q.deadline.Sub(now))
+			break
 		}
-		wait = pollTimeout(wait, q.deadline.Sub(now))
-		write = write || q.pending
+		if q.queued != nil || q.attempts >= maxDNSAttempts {
+			s.failQuery(q)
+			continue
+		}
+		q.queued = s.dnsQueue.PushBack(q)
+		q.deadline = now.Add(dnsTimeout)
+		s.dnsTimers.MoveToBack(q.timer)
 	}
-	return wait, write
+	return wait, s.dnsQueue.Len() > 0
 }
+
 func (s *server) sendQueries() {
-	for id, q := range s.queries {
-		if q.pending {
-			_, e := unix.Write(s.dns, q.packet)
-			if transient(e) {
-				return
-			}
-			if e != nil {
-				q.c.fail(replyHostUnreachable)
-				delete(s.queries, id)
-				continue
-			}
-			q.attempts++
-			q.deadline = time.Now().Add(dnsTimeout)
-			q.pending = false
+	for i := 0; i < dnsSendBatch && s.dnsQueue.Len() > 0; i++ {
+		q := s.dnsQueue.Front().Value.(*query)
+		_, err := unix.Write(s.dns, q.packet)
+		if transient(err) {
+			return
 		}
+		if err == unix.ECONNREFUSED {
+			// ICMP-ошибка может относиться к предыдущей датаграмме общего сокета.
+			s.dnsQueue.MoveToBack(q.queued)
+			continue
+		}
+		if err != nil {
+			s.failQuery(q)
+			continue
+		}
+		s.dnsQueue.Remove(q.queued)
+		q.queued = nil
+		q.attempts++
+		q.deadline = time.Now().Add(dnsTimeout)
+		s.dnsTimers.MoveToBack(q.timer)
 	}
 }
 func (s *server) answer() {
@@ -108,13 +137,21 @@ func (s *server) answer() {
 	if _, e = p.Question(); e != dnsmessage.ErrSectionDone {
 		return
 	}
-	delete(s.queries, h.ID)
+	s.removeQuery(h.ID)
+	defer s.refresh(q.c)
 	aliases := map[string]string{}
 	ips := map[string][4]byte{}
 	for h.RCode == dnsmessage.RCodeSuccess {
 		r, e := p.Answer()
-		if e != nil {
+		if e == dnsmessage.ErrSectionDone {
 			break
+		}
+		if e != nil {
+			if h.Truncated {
+				break
+			} // Используем целые записи из усечённой датаграммы.
+			q.c.fail(replyHostUnreachable)
+			return
 		}
 		if r.Header.Class != dnsmessage.ClassINET {
 			continue

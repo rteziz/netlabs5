@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"container/list"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -20,7 +21,6 @@ const (
 	handshakeTimeout = 15 * time.Second
 	connectTimeout   = 30 * time.Second
 	replyTimeout     = 5 * time.Second
-	relayIdleTimeout = 15 * time.Minute
 )
 
 const limit = 64 * 1024
@@ -82,6 +82,7 @@ const (
 )
 
 type client struct {
+	slot, timerIndex             int
 	deadline                     time.Time
 	remoteAddr                   netip.AddrPort
 	fd, peer, port               int
@@ -91,11 +92,13 @@ type client struct {
 	id                           uint16
 }
 type server struct {
-	verbose       bool
-	listener, dns int
-	clients       map[int]*client
-	queries       map[uint16]*query
-	scratch       [limit]byte
+	poll                pollSet
+	dnsQueue, dnsTimers list.List
+	verbose             bool
+	listener, dns       int
+	clients             map[int]*client
+	queries             map[uint16]*query
+	scratch             [limit]byte
 }
 
 func socket(kind int) (int, error) {
@@ -112,6 +115,8 @@ func socket(kind int) (int, error) {
 	}
 	return fd, nil
 }
+func tcpNoDelay(fd int) error { return unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_NODELAY, 1) }
+
 func transient(e error) bool { return e == unix.EAGAIN || e == unix.EINTR }
 func (s *server) logClient(c *client, event string) {
 	if s.verbose {
@@ -125,8 +130,10 @@ func (s *server) drop(c *client) {
 		return
 	}
 	if q := s.queries[c.id]; q != nil && q.c == c {
-		delete(s.queries, c.id)
+		s.removeQuery(c.id)
 	}
+	// Убираем сессию из poll до закрытия обоих сокетов.
+	s.poll.remove(c)
 	delete(s.clients, c.fd)
 	_ = unix.Close(c.fd)
 	if c.peer >= 0 {
@@ -135,10 +142,15 @@ func (s *server) drop(c *client) {
 }
 func (c *client) startClosing() {
 	c.state = closing
+	// Ограничиваем время на отправку последнего ответа клиенту.
 	c.deadline = time.Now().Add(replyTimeout)
 }
 
 func (c *client) fail(code byte) {
+	if c.peer >= 0 {
+		_ = unix.Close(c.peer)
+		c.peer = -1
+	}
 	c.down = append(c.down, socksVersion, code, socksReserved, addressIPv4, 0, 0, 0, 0, 0, 0)
 	c.startClosing()
 }
@@ -149,6 +161,10 @@ func (s *server) connect(c *client, ip [ipv4AddressSize]byte) {
 		return
 	}
 	c.peer = fd
+	if err := tcpNoDelay(fd); err != nil {
+		c.fail(replyGeneralFailure)
+		return
+	}
 	e = unix.Connect(fd, &unix.SockaddrInet4{Addr: ip, Port: c.port})
 	c.deadline = time.Now().Add(connectTimeout)
 	c.state = connecting
@@ -180,8 +196,9 @@ func (s *server) connected(c *client) {
 	c.down = append(c.down, socksVersion, replySucceeded, socksReserved, addressIPv4)
 	c.down = append(c.down, v.Addr[:]...)
 	c.down = binary.BigEndian.AppendUint16(c.down, uint16(v.Port))
-	c.deadline = time.Now().Add(relayIdleTimeout)
+	c.deadline = time.Time{}
 	c.state = relay
+	// После CONNECT передаём отложенный FIN, если очередь уже пуста.
 	s.finishRelay(c)
 }
 func (s *server) parse(c *client) {
@@ -239,6 +256,7 @@ func (s *server) parse(c *client) {
 	}
 }
 func (s *server) io(c *client, peer bool, events int16) {
+	// Удаляем сессию, иначе poll снова вернёт тот же недействительный fd.
 	if events&unix.POLLNVAL != 0 {
 		s.drop(c)
 		return
@@ -270,9 +288,7 @@ func (s *server) io(c *client, peer bool, events int16) {
 		}
 		if n > 0 {
 			*out = (*out)[n:]
-			if c.state == relay {
-				c.deadline = time.Now().Add(relayIdleTimeout)
-			}
+
 		}
 	}
 	if events&(unix.POLLIN|unix.POLLHUP) != 0 && !*end && c.state != closing && len(*in) < limit {
@@ -283,9 +299,7 @@ func (s *server) io(c *client, peer bool, events int16) {
 		}
 		if n > 0 {
 			*in = append(*in, s.scratch[:n]...)
-			if c.state == relay {
-				c.deadline = time.Now().Add(relayIdleTimeout)
-			}
+
 			if !peer {
 				s.parse(c)
 			}
@@ -343,7 +357,6 @@ func interest(read, write bool) int16 {
 	return v
 }
 
-// expireSession returns true when the session has been removed.
 func (s *server) expireSession(c *client, now time.Time) bool {
 	if c.deadline.IsZero() || now.Before(c.deadline) {
 		return false
@@ -366,50 +379,56 @@ func pollTimeout(wait int, remaining time.Duration) int {
 
 func (s *server) loop() error {
 	type endpoint struct {
-		c    *client
-		peer bool
+		c      *client
+		peer   bool
+		events int16
 	}
+	s.poll.fds = make([]unix.PollFd, 2)
+	var ready []endpoint
 	var retryAcceptAt time.Time
 	for {
 		now := time.Now()
 		timeout, wantWrite := s.timers(now)
 		listener := s.listener
 		if remaining := retryAcceptAt.Sub(now); remaining > 0 {
-			listener = -1 // poll игнорирует отрицательный дескриптор.
+			listener = -1
 			timeout = pollTimeout(timeout, remaining)
 		}
-		fds := []unix.PollFd{{Fd: int32(listener), Events: unix.POLLIN}, {Fd: int32(s.dns), Events: interest(true, wantWrite)}}
-		ends := []endpoint{}
-		add := func(fd int, c *client, peer bool, mask int16) {
-			if mask != 0 {
-				fds = append(fds, unix.PollFd{Fd: int32(fd), Events: mask})
-				ends = append(ends, endpoint{c, peer})
-			}
-		}
-		for _, c := range s.clients {
-			if s.expireSession(c, now) {
-				continue
-			}
-			if !c.deadline.IsZero() {
-				timeout = pollTimeout(timeout, c.deadline.Sub(now))
-			}
-			add(c.fd, c, false, interest(!c.eof && c.state != closing && len(c.up) < limit, len(c.down) > 0))
-			add(c.peer, c, true, interest(c.state == relay && !c.peerEOF && len(c.down) < limit, c.state == connecting || c.state == relay && len(c.up) > 0))
-		}
-		_, e := unix.Poll(fds, timeout)
+		timeout = s.sessionTimeout(now, timeout)
+		fds := s.poll.fds
+		fds[0] = pollFD(listener, unix.POLLIN)
+		fds[1] = pollFD(s.dns, interest(true, wantWrite))
+		n, e := unix.Poll(fds, timeout)
 		if e == unix.EINTR {
 			continue
 		}
 		if e != nil {
 			return e
 		}
-		if fds[0].Revents != 0 {
+		// Обработчики могут удалить клиента и переставить слоты poll.
+		// Сначала сохраняем только готовые события.
+		ready = ready[:0]
+		listenerEvents, dnsEvents := fds[0].Revents, fds[1].Revents
+		if listenerEvents != 0 {
+			n--
+		}
+		if dnsEvents != 0 {
+			n--
+		}
+		for i := 2; n > 0 && i < len(fds); i++ {
+			if ev := fds[i].Revents; ev != 0 {
+				ready = append(ready, endpoint{s.poll.owners[(i-2)/2], i%2 == 1, ev})
+				n--
+			}
+		}
+		if listenerEvents != 0 {
 			fd, remote, e := unix.Accept(s.listener)
 			if e == nil {
-				if unix.SetNonblock(fd, true) == nil {
+				if unix.SetNonblock(fd, true) == nil && tcpNoDelay(fd) == nil {
 					addr := remote.(*unix.SockaddrInet4)
-					c := &client{fd: fd, peer: -1, deadline: time.Now().Add(handshakeTimeout), remoteAddr: netip.AddrPortFrom(netip.AddrFrom4(addr.Addr), uint16(addr.Port))}
+					c := &client{slot: -1, timerIndex: -1, fd: fd, peer: -1, deadline: time.Now().Add(handshakeTimeout), remoteAddr: netip.AddrPortFrom(netip.AddrFrom4(addr.Addr), uint16(addr.Port))}
 					s.clients[fd] = c
+					s.refresh(c)
 					s.logClient(c, "подключился")
 				} else {
 					err := unix.Close(fd)
@@ -418,22 +437,25 @@ func (s *server) loop() error {
 					}
 				}
 			} else if e == unix.EMFILE || e == unix.ENFILE {
+				// При нехватке дескрипторов откладываем только приём новых клиентов.
 				retryAcceptAt = time.Now().Add(acceptRetryDelay)
 			} else if !transient(e) && e != unix.ECONNABORTED {
 				return e
 			}
 		}
-		if fds[1].Revents&(unix.POLLIN|unix.POLLERR) != 0 {
+		if dnsEvents&(unix.POLLIN|unix.POLLERR) != 0 {
 			s.answer()
 		}
-		if fds[1].Revents&unix.POLLOUT != 0 {
+		if dnsEvents&unix.POLLOUT != 0 {
 			s.sendQueries()
 		}
-		for i, p := range ends {
-			if ev := fds[i+2].Revents; ev != 0 && s.clients[p.c.fd] == p.c {
-				s.io(p.c, p.peer, ev)
+		for _, p := range ready {
+			if s.clients[p.c.fd] == p.c {
+				s.io(p.c, p.peer, p.events)
+				s.refresh(p.c)
 			}
 		}
+		clear(ready)
 	}
 }
 func serve() error {
