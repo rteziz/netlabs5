@@ -11,12 +11,13 @@ import (
 )
 
 const (
-	dnsSendBatch                     = 16
-	dnsTimeout                       = 2 * time.Second
-	defaultDNSPort                   = 53
-	maxDNSAttempts                   = 3
-	maxDNSQueries                    = 1 << 16
-	dnsOpCodeQuery dnsmessage.OpCode = 0
+	dnsSendBatch                         = 16
+	dnsWriteRetryDelay                   = 100 * time.Millisecond
+	dnsTimeout                           = 2 * time.Second
+	defaultDNSPort                       = 53
+	maxDNSAttempts                       = 3
+	maxDNSQueries                        = 1 << 16
+	dnsOpCodeQuery     dnsmessage.OpCode = 0
 )
 
 type query struct {
@@ -90,7 +91,13 @@ func (s *server) timers(now time.Time) (int, bool) {
 		q.deadline = now.Add(dnsTimeout)
 		s.dnsTimers.MoveToBack(q.timer)
 	}
-	return wait, s.dnsQueue.Len() > 0
+	if s.dnsQueue.Len() == 0 {
+		return wait, false
+	}
+	if now.Before(s.dnsWriteRetryAt) {
+		return pollTimeout(wait, s.dnsWriteRetryAt.Sub(now)), false
+	}
+	return wait, true
 }
 
 func (s *server) sendQueries() {
@@ -103,7 +110,9 @@ func (s *server) sendQueries() {
 		if err == unix.ECONNREFUSED {
 			// ICMP-ошибка может относиться к предыдущей датаграмме общего сокета.
 			s.dnsQueue.MoveToBack(q.queued)
-			continue
+			// Пока длится пауза, poll ждёт таймер или чтение с общего сокета.
+			s.dnsWriteRetryAt = time.Now().Add(dnsWriteRetryDelay)
+			return
 		}
 		if err != nil {
 			s.failQuery(q)
@@ -127,7 +136,7 @@ func (s *server) answer() {
 		return
 	}
 	q := s.queries[h.ID]
-	if q == nil {
+	if q == nil || q.attempts == 0 {
 		return
 	}
 	question, e := p.Question()

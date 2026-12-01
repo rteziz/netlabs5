@@ -94,6 +94,7 @@ type client struct {
 type server struct {
 	poll                pollSet
 	dnsQueue, dnsTimers list.List
+	dnsWriteRetryAt     time.Time
 	verbose             bool
 	listener, dns       int
 	clients             map[int]*client
