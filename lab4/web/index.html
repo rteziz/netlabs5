@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Змейка по сети</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <div class="tower" aria-hidden="true"><div class="tower-axis"></div></div>
+  <header class="topbar"><span class="snake-mark" aria-hidden="true">▞</span> Змейка по сети</header>
+  <main class="layout">
+    <aside class="catalog">
+      <h2>Доступные игры</h2>
+      <div class="sources">
+        <span id="lanSource">Локальная сеть</span><span id="courseSource">Сервер курса</span>
+      </div>
+      <div id="games"></div>
+      <button class="primary create" id="create" type="button">＋ Создать игру</button>
+    </aside>
+    <section class="arena">
+      <h1 id="title">Игровое поле</h1>
+      <p class="muted" id="subtitle">Выберите игру или создайте свою</p>
+      <div class="field-frame">
+        <div id="field"><canvas id="board" aria-label="Игровое поле"></canvas></div>
+        <div id="empty"><strong>Вы ещё не в игре</strong></div>
+      </div>
+      <div class="control-strip" id="controlStrip" hidden>
+        <strong id="mode"></strong>
+        <span class="muted" id="hint"></span>
+      </div>
+      <nav class="pad" aria-label="Управление змейкой" id="pad" hidden>
+        <button data-dir="LEFT" aria-label="Влево">←</button><button data-dir="UP" aria-label="Вверх">↑</button>
+        <button data-dir="DOWN" aria-label="Вниз">↓</button><button data-dir="RIGHT" aria-label="Вправо">→</button>
+      </nav>
+      <p id="pending" role="status" hidden></p>
+      <p id="error" role="alert" hidden></p>
+    </section>
+    <aside class="details">
+      <h2>Участники <small id="playerCount">0/6</small></h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Имя</th><th>Очки</th><th>Роль</th><th>Статус</th></tr></thead>
+          <tbody id="players"></tbody>
+        </table>
+      </div>
+      <section class="metrics">
+        <h3>Параметры игры</h3>
+        <dl>
+          <dt>Змейки</dt><dd id="snakeCount">—</dd>
+          <dt>Запас еды</dt><dd id="foodStatic">—</dd>
+          <dt>Цель еды</dt><dd id="foodTarget">—</dd>
+          <dt>Еды на поле</dt><dd id="foodCount">—</dd>
+        </dl>
+      </section>
+      <form class="notebook" id="notebook" aria-label="Тетрадь смерти" hidden>
+        <div class="notebook-sheet">
+          <div id="noteEntries" aria-live="polite"></div>
+          <input id="targetName" aria-label="Ник игрока. Enter — записать" title="Введите ник и нажмите Enter"
+               required maxlength="24" autocomplete="off" spellcheck="false" enterkeyhint="next">
+        </div>
+      </form>
+      <div class="actions" id="actions" hidden>
+        <button id="invite" hidden>Пригласить робота</button>
+        <button class="primary" id="changeStatus">Смотреть</button>
+        <button class="danger" id="leave">Выйти из игры</button>
+      </div>
+    </aside>
+  </main>
+
+  <dialog id="dialog" aria-labelledby="dialogTitle">
+    <form id="entry">
+      <div class="modal-heading"><h2 id="dialogTitle">Создать игру</h2><button type="button" class="close" id="close" aria-label="Закрыть">×</button></div>
+      <label id="locationLabel">Где создать
+        <select id="location"><option value="create">Локальная сеть</option><option value="server">Сервер курса</option></select>
+      </label>
+      <label>Ваше имя<input id="name" autocomplete="nickname" required maxlength="24" placeholder="Имя игрока"></label>
+      <label id="gameLabel">Название игры<input id="game" required maxlength="32" placeholder="Практика"></label>
+      <fieldset id="config"><legend>Параметры поля</legend>
+        <label>Ширина<input id="width" type="number" min="10" max="100" value="20" required></label>
+        <label>Высота<input id="height" type="number" min="10" max="100" value="15" required></label>
+        <label>Запас еды<input id="stock" type="number" min="0" max="10" value="2" required></label>
+        <label>Ход, мс<input id="delay" type="number" min="100" max="3000" value="300" required></label>
+      </fieldset>
+      <p class="muted" id="serverHint" hidden>Сервер выберет параметры поля и добавит робота.</p>
+      <p class="form-error" id="formError" role="alert" hidden></p>
+      <button type="submit" class="primary" id="submit">Создать</button>
+    </form>
+  </dialog>
+</body>
+</html>

@@ -12,6 +12,7 @@ mcdisc
 CODE_WALKTHROUGH.md
 WORKFLOW.md
 THEORY.md
+RAZBOR_TZ.md
 *.prof
 /vendor/
 .idea/
@@ -20,4 +21,3 @@ THEORY.md
 .DS_Store
 Thumbs.db
 .env
-lab4/
