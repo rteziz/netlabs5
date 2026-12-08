@@ -170,7 +170,13 @@ func (s *server) answer() {
 		case *dnsmessage.AResource:
 			ips[key] = body.A
 		case *dnsmessage.CNAMEResource:
-			aliases[key] = strings.ToLower(body.CNAME.String())
+			target := strings.ToLower(body.CNAME.String())
+			if previous, exists := aliases[key]; exists && previous != target {
+				// У одного имени не может быть двух разных целей CNAME.
+				q.c.fail(replyHostUnreachable)
+				return
+			}
+			aliases[key] = target
 		}
 	}
 	key := strings.ToLower(q.name.String())
