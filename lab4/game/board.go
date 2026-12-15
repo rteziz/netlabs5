@@ -1,4 +1,4 @@
-// Package game implements the rules shared by the host and the clients.
+// Package game содержит правила движения, размещения змей и проверки состояния поля.
 package game
 
 import (
@@ -16,20 +16,24 @@ var step = [...]Cell{
 	p.Direction_LEFT: {-1, 0}, p.Direction_RIGHT: {1, 0},
 }
 
+// validDirection проверяет допустимость направления движения головы.
 func validDirection(d p.Direction) bool { return d >= p.Direction_UP && d <= p.Direction_RIGHT }
 
-// Shift and wrap an on-board cell by a small offset.
+// move смещает клетку и переносит её через противоположный край поля при пересечении границы.
 func (a Cell) move(d Cell, c *p.GameConfig) Cell {
 	w, h := c.GetWidth(), c.GetHeight()
 	return Cell{(a.X + d.X + w) % w, (a.Y + d.Y + h) % h}
 }
 
+// onBoard проверяет, лежит ли абсолютная координата внутри поля.
 func (a Cell) onBoard(c *p.GameConfig) bool {
 	return a.X >= 0 && a.X < c.GetWidth() && a.Y >= 0 && a.Y < c.GetHeight()
 }
 
+// cell читает координаты protobuf-точки во внутренний тип Cell.
 func cell(v *p.GameState_Coord) Cell { return Cell{v.GetX(), v.GetY()} }
 
+// coord преобразует клетку или смещение в protobuf-точку, опуская нулевые компоненты.
 func coord(a Cell) *p.GameState_Coord {
 	v := new(p.GameState_Coord)
 	if a.X != 0 {
@@ -41,6 +45,7 @@ func coord(a Cell) *p.GameState_Coord {
 	return v
 }
 
+// sign возвращает единичный шаг по оси со знаком смещения или ноль.
 func sign(v int32) int32 {
 	if v < 0 {
 		return -1
@@ -51,7 +56,8 @@ func sign(v int32) int32 {
 	return 0
 }
 
-// Cells expands the wire representation from the head to the tail.
+// Cells разворачивает сетевые смещения тела в соседние клетки от головы к хвосту с учётом границ
+// тора.
 func Cells(s *p.GameState_Snake, c *p.GameConfig) ([]Cell, error) {
 	if err := ValidateConfig(c); err != nil {
 		return nil, err
@@ -82,7 +88,7 @@ func Cells(s *p.GameState_Snake, c *p.GameConfig) ([]Cell, error) {
 	return body, nil
 }
 
-// Consecutive unit steps in the same direction form one signed wire offset.
+// encode сжимает последовательные шаги тела в прямые отрезки для передачи по сети.
 func encode(body []Cell) []*p.GameState_Coord {
 	points := []*p.GameState_Coord{coord(body[0])}
 	var run, previous Cell
@@ -109,10 +115,11 @@ func encode(body []Cell) []*p.GameState_Coord {
 	return append(points, coord(run))
 }
 
+// occupied собирает множество клеток, занятых всеми змейками на поле.
 func (g *Game) occupied() map[Cell]bool {
 	used := make(map[Cell]bool)
 	for _, snake := range g.State.Snakes {
-		body, _ := Cells(snake, g.Config) // The authoritative state was validated on restore.
+		body, _ := Cells(snake, g.Config) // При восстановлении движка снимок уже прошёл проверку.
 		for _, a := range body {
 			used[a] = true
 		}
@@ -120,6 +127,8 @@ func (g *Game) occupied() map[Cell]bool {
 	return used
 }
 
+// spawn ищет свободный от змей квадрат 5×5 и подбирает голову и хвост на соседних клетках без
+// еды.
 func (g *Game) spawn(id int32) *p.GameState_Snake {
 	if len(g.State.Snakes) >= 4 {
 		return nil
@@ -161,6 +170,8 @@ func (g *Game) spawn(id int32) *p.GameState_Snake {
 	return nil
 }
 
+// refill случайно размещает недостающую еду на свободных клетках до цели «запас плюс число
+// змеек».
 func (g *Game) refill() {
 	missing := int(g.Config.GetFoodStatic()) + len(g.State.Snakes) - len(g.State.Foods)
 	if missing <= 0 {

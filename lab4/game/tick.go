@@ -7,12 +7,15 @@ import (
 	p "lab4/protocol"
 )
 
+// score прибавляет очко до предельного значения int32.
 func score(player *p.GamePlayer) {
 	if player.GetScore() < math.MaxInt32 {
 		(*player.Score)++
 	}
 }
 
+// Tick сначала двигает все тела по одному состоянию поля, затем проверяет столкновения, удаляет
+// погибших и пополняет еду.
 func (g *Game) Tick() error {
 	if g.State.GetStateOrder() == math.MaxInt32 {
 		return ErrOrder
@@ -23,7 +26,7 @@ func (g *Game) Tick() error {
 		food[cell(f)] = true
 	}
 
-	// First move every snake against the same beginning-of-turn food map.
+	// Все змейки двигаются по одной карте еды, зафиксированной в начале хода.
 	bodies := make([][]Cell, len(g.State.Snakes))
 	for i, snake := range g.State.Snakes {
 		body, _ := Cells(snake, g.Config)
@@ -45,7 +48,7 @@ func (g *Game) Tick() error {
 	clear(g.turns)
 	g.State.Foods = slices.DeleteFunc(g.State.Foods, func(f *p.GameState_Coord) bool { return eaten[cell(f)] })
 
-	// Bodies remain obstacles for the whole collision pass, including dead snakes.
+	// До конца проверки столкновений тела всех змеек остаются препятствиями, даже если змейка уже погибла.
 	survivors := make([]*p.GameState_Snake, 0, len(bodies))
 	for i, body := range bodies {
 		snake := g.State.Snakes[i]

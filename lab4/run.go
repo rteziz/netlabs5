@@ -14,10 +14,11 @@ import (
 	"os/signal"
 	"time"
 
-	"golang.org/x/net/netutil"
-	"google.golang.org/protobuf/proto"
 	"lab4/game"
 	pb "lab4/protocol"
+
+	"golang.org/x/net/netutil"
+	"google.golang.org/protobuf/proto"
 )
 
 //go:embed web
@@ -28,6 +29,7 @@ type action struct {
 	Width, Height, FoodStatic, Delay          int32
 }
 
+// status переводит строку из браузера в статус PLAYING или VIEWING.
 func status(value string) (pb.PlayerStatus, error) {
 	v, ok := pb.PlayerStatus_value[value]
 	if !ok {
@@ -36,6 +38,7 @@ func status(value string) (pb.PlayerStatus, error) {
 	return pb.PlayerStatus(v), nil
 }
 
+// act выполняет действие из интерфейса: выбор игры, управление змейкой или выход из сессии.
 func (n *network) act(a action) error {
 	node := n.node
 	switch a.Action {
@@ -118,6 +121,7 @@ func (n *network) act(a action) error {
 	}
 }
 
+// handler связывает HTTP-маршруты с интерфейсом, чтением состояния и обработкой команд.
 func (n *network) handler() http.Handler {
 	mux := http.NewServeMux()
 	web, err := fs.Sub(assets, "web")
@@ -156,6 +160,7 @@ func (n *network) handler() http.Handler {
 	return mux
 }
 
+// run открывает локальный веб-интерфейс и запускает сетевой обмен до остановки сервера.
 func run() {
 	port := flag.Int("port", 8080, "порт локального веб-интерфейса (0 — выбрать свободный)")
 	flag.Parse()
@@ -163,7 +168,12 @@ func run() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer listener.Close()
+	defer func(listener net.Listener) {
+		err := listener.Close()
+		if err != nil {
+
+		}
+	}(listener)
 	n, err := startNetwork()
 	if err != nil {
 		log.Fatal(err)
@@ -174,7 +184,13 @@ func run() {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt)
 	defer signal.Stop(stop)
-	go func() { <-stop; server.Close() }()
+	go func() {
+		<-stop
+		err := server.Close()
+		if err != nil {
+			return
+		}
+	}()
 	if err := server.Serve(netutil.LimitListener(listener, 32)); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Print(err)
 	}

@@ -8,6 +8,8 @@ import (
 	p "lab4/protocol"
 )
 
+// Steer принимает поворот из интерфейса: ведущий записывает его в движок, клиент отправляет
+// ведущему.
 func (n *Node) Steer(d p.Direction) error {
 	if n.Phase != "active" || n.State == nil || player(n.State, n.ID).GetStatus() != p.PlayerStatus_PLAYING {
 		return errors.New("Вы не управляете змейкой")
@@ -28,11 +30,14 @@ func (n *Node) Steer(d p.Direction) error {
 		return errors.New(n.Notice)
 	}
 	m.Type = &p.GameMessage_Steer{Steer: &p.GameMessage_SteerMsg{Direction: d.Enum()}}
-	if !n.track(n.Master, m) {
+	if len(n.peers[n.Master].waiting) > 0 || !n.track(n.Master, m) {
 		return errors.New("Очередь команд заполнена")
 	}
 	return nil
 }
+
+// Status запрашивает смену собственного статуса. На клиенте результат появится в снимке от
+// ведущего.
 func (n *Node) Status(status p.PlayerStatus) error {
 	if n.Phase != "active" || !validStatus(status) {
 		return errors.New("Смена статуса сейчас недоступна")
@@ -52,13 +57,14 @@ func (n *Node) Status(status p.PlayerStatus) error {
 		return errors.New(n.Notice)
 	}
 	m.Type = &p.GameMessage_PlayerStatusChange{PlayerStatusChange: &p.GameMessage_PlayerStatusChangeMsg{Status: status.Enum()}}
-	if !n.track(n.Master, m) {
+	if len(n.peers[n.Master].waiting) > 0 || !n.track(n.Master, m) {
 		return errors.New("Очередь команд заполнена")
 	}
 	return nil
 }
 
-// DeathNote is local to the authoritative host.
+// DeathNote переводит игрока с указанным ником в наблюдатели и рассылает результат. Действие
+// доступно ведущему.
 func (n *Node) DeathNote(name string) error {
 	if n.engine == nil || n.Phase != "active" {
 		return errors.New("Тетрадь доступна только ведущему активной игры")
@@ -83,6 +89,8 @@ func (n *Node) DeathNote(name string) error {
 	return nil
 }
 
+// Leave начинает выход: клиент отправляет Leave, а ведущий с заместителем сначала передаёт ему
+// последний снимок.
 func (n *Node) Leave() error {
 	if n.Phase == "leaving" {
 		return nil
@@ -91,15 +99,20 @@ func (n *Node) Leave() error {
 		n.Abort("")
 		return nil
 	}
-	n.Phase = "leaving"
-	n.deadline = n.now().Add(timeout)
+
 	if n.engine != nil {
 		d := rolePlayer(n.State, p.NodeRole_DEPUTY)
 		if d == nil {
 			n.Abort("")
 			return nil
 		}
-		n.transferSeq = n.sendState(endpoint(d), d.GetId())
+		seq := n.sendState(endpoint(d), d.GetId())
+		if seq < 0 {
+			return errors.New("Не удалось отправить последний снимок заместителю")
+		}
+		n.transferSeq = seq
+		n.Phase = "leaving"
+		n.deadline = n.now().Add(timeout)
 		return nil
 	}
 	m := n.packet(n.peers[n.Master].id)
@@ -107,9 +120,16 @@ func (n *Node) Leave() error {
 		return errors.New(n.Notice)
 	}
 	m.Type = &p.GameMessage_Leave{Leave: &p.GameMessage_LeaveMsg{}}
-	n.track(n.Master, m)
+	if len(n.peers[n.Master].waiting) > 0 || !n.track(n.Master, m) {
+		return errors.New("Не удалось отправить запрос на выход")
+	}
+	n.Phase = "leaving"
+	n.deadline = n.now().Add(timeout)
 	return nil
 }
+
+// Tick проверяет сроки подключения, повторов и потери связи. У ведущего отдельно запускает
+// игровой ход по расписанию.
 func (n *Node) Tick() {
 	now := n.now()
 	switch n.Phase {
@@ -176,6 +196,10 @@ func (n *Node) Tick() {
 				}
 			}
 		}
+		n.flush(a, s)
+		if n.Phase == "" {
+			return
+		}
 		if s.id != 0 && now.Sub(s.sent) >= retry {
 			hasPing := false
 			for _, q := range s.pending {
@@ -186,6 +210,9 @@ func (n *Node) Tick() {
 			}
 			if !hasPing {
 				n.ping(a, s)
+				if n.Phase == "" {
+					return
+				}
 			}
 		}
 	}
@@ -201,6 +228,8 @@ func (n *Node) Tick() {
 		n.broadcast()
 	}
 }
+
+// ping отправляет соседу запрос подтверждения связи в период без другого исходящего трафика.
 func (n *Node) ping(addr netip.AddrPort, s *peer) {
 	m := n.packet(s.id)
 	if m == nil {

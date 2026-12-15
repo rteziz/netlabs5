@@ -5,11 +5,12 @@ import (
 	"math"
 	"slices"
 
-	"google.golang.org/protobuf/proto"
 	p "lab4/protocol"
+
+	"google.golang.org/protobuf/proto"
 )
 
-// The session owns Game and serializes all mutations on its event loop.
+// Сессия управляет движком Game и последовательно применяет изменения состояния.
 type Game struct {
 	Config    *p.GameConfig
 	State     *p.GameState
@@ -19,6 +20,7 @@ type Game struct {
 
 var ErrOrder = errors.New("исчерпаны номера состояний игры")
 
+// New проверяет конфигурацию и создаёт пустой движок, в который затем добавляют создателя игры.
 func New(c *p.GameConfig) (*Game, error) {
 	if err := ValidateConfig(c); err != nil {
 		return nil, err
@@ -36,6 +38,7 @@ func New(c *p.GameConfig) (*Game, error) {
 	}, nil
 }
 
+// Restore восстанавливает движок из проверенного снимка для продолжения игры новым ведущим.
 func Restore(c *p.GameConfig, s *p.GameState) (*Game, error) {
 	if err := ValidateState(c, s); err != nil {
 		return nil, err
@@ -44,7 +47,7 @@ func Restore(c *p.GameConfig, s *p.GameState) (*Game, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Keep a private copy stripped of unknown fields even when we become MASTER.
+	// При переходе в роль ведущего создаём собственную копию снимка без неизвестных полей.
 	buf, err := proto.Marshal(s)
 	if err != nil {
 		return nil, err
@@ -52,8 +55,8 @@ func Restore(c *p.GameConfig, s *p.GameState) (*Game, error) {
 	if err = (proto.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(buf, g.State); err != nil {
 		return nil, err
 	}
-	// Peers may explicitly encode default coordinates or split straight runs.
-	// Emit the compact representation from our own endpoint after a handoff.
+	// Другие узлы могут явно передать нулевые координаты или разбить прямой участок тела на несколько отрезков.
+	// После передачи управления рассылаем снимки в компактном представлении.
 	for _, snake := range g.State.Snakes {
 		body, _ := Cells(snake, g.Config)
 		snake.Points = encode(body)
@@ -64,6 +67,7 @@ func Restore(c *p.GameConfig, s *p.GameState) (*Game, error) {
 	return g, nil
 }
 
+// Player находит участника по ID в текущем состоянии движка.
 func (g *Game) Player(id int32) *p.GamePlayer {
 	for _, v := range g.State.Players.Players {
 		if v.GetId() == id {
@@ -73,7 +77,7 @@ func (g *Game) Player(id int32) *p.GamePlayer {
 	return nil
 }
 
-// CanSpawn accounts for field space and the snake limit when a viewer returns.
+// CanSpawn проверяет наличие места для новой змейки при возвращении наблюдателя.
 func CanSpawn(c *p.GameConfig, s *p.GameState) bool {
 	if s == nil || ValidateConfig(c) != nil {
 		return false
@@ -82,10 +86,13 @@ func CanSpawn(c *p.GameConfig, s *p.GameState) bool {
 	return g.spawn(0) != nil
 }
 
+// CanJoin проверяет, можно ли принять нового участника со змейкой с учётом лимитов и свободного
+// места.
 func (g *Game) CanJoin() bool {
 	return len(g.State.Players.Players) < 6 && g.State.GetNextPlayerId() < math.MaxInt32 && g.spawn(g.State.GetNextPlayerId()) != nil
 }
 
+// Add выдаёт участнику ID и роль, а при входе в статусе PLAYING размещает его змейку.
 func (g *Game) Add(name string, kind p.PlayerType, status p.PlayerStatus, ip string, port int32) (int32, error) {
 	if !validName(name) {
 		return 0, errors.New("имя должно занимать от 1 до 24 байт UTF-8")
@@ -135,11 +142,13 @@ func (g *Game) Add(name string, kind p.PlayerType, status p.PlayerStatus, ip str
 	return id, nil
 }
 
+// removeSnake удаляет тело змейки и её ожидающий поворот.
 func (g *Game) removeSnake(id int32) {
 	g.State.Snakes = slices.DeleteFunc(g.State.Snakes, func(s *p.GameState_Snake) bool { return s.GetPlayerId() == id })
 	delete(g.turns, id)
 }
 
+// Remove исключает участника из игры и при необходимости переназначает ведущего и заместителя.
 func (g *Game) Remove(id int32) error {
 	player := g.Player(id)
 	if player == nil {
@@ -174,6 +183,8 @@ func (g *Game) Remove(id int32) error {
 	return nil
 }
 
+// Status переводит участника в просмотр или размещает новую змейку при возвращении; очки и роль
+// сохраняются.
 func (g *Game) Status(id int32, status p.PlayerStatus) error {
 	player := g.Player(id)
 	if player == nil || !validStatus(status) {
@@ -200,6 +211,7 @@ func (g *Game) Status(id int32, status p.PlayerStatus) error {
 	return nil
 }
 
+// Steer запоминает последний допустимый поворот до хода, проверяя порядок команд и положение шеи.
 func (g *Game) Steer(id int32, d p.Direction, seq int64) bool {
 	if last, seen := g.lastSteer[id]; seq < 0 || (seen && seq <= last) || !validDirection(d) {
 		return false

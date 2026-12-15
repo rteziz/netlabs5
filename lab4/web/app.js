@@ -18,7 +18,7 @@ let busy = false;
 let previousCards = '';
 let previousPlayers = '';
 let previousBoard = '';
-// Spread the lights along a tapered helix.
+// Располагаем светящиеся слои вдоль сужающейся спирали.
 const tower = document.querySelector('.tower-axis');
 const layers = 40;
 for (let floor = 0; floor < layers; floor++) {
@@ -38,7 +38,7 @@ function me() {
   return view.session?.players?.find(p => p.id === view.session.selfId);
 }
 
-// Assign distinct colors even when player IDs have gaps after departures.
+// Назначаем разные цвета, даже если после выхода участников в нумерации остались пропуски.
 function playerColor(id) {
   const players = (view.session?.players || []).map(p => p.id).sort((a, b) => a - b);
   const colors = ['#a6e2ff', '#73e2cf', '#f4cc83', '#aa9df5', '#efa6cd', '#719cfa'];
@@ -173,16 +173,10 @@ function render() {
   show('pad', Boolean(playing)); show('actions', Boolean(s || view.pending));
   show('changeStatus', Boolean(self));
   text('leave', s ? 'Выйти из игры' : 'Отменить подключение');
-  show('notebook', self?.role === 'MASTER');
+  const notebookAvailable = self?.role === 'MASTER';
+  show('notebook', notebookAvailable);
   byId('targetName').readOnly = waiting;
-  if (self?.role !== 'MASTER') {
-    byId('targetName').value = '';
-    pendingNote = null;
-    byId('targetName').parentElement.scrollTop = byId('targetName').parentElement.scrollHeight;
-  }
-  byId('targetName').readOnly = waiting || Boolean(s?.notePending);
   if (!notebookAvailable) {
-    pendingNote=null;
     byId('targetName').value = '';
     if (byId('noteEntries').childElementCount) byId('noteEntries').replaceChildren();
   }
@@ -215,7 +209,7 @@ async function send(body) {
   if (!res.ok) {
     const message = (await res.text()).trim();
     let parsed;
-    try { parsed = JSON.parse(message); } catch { /* Plain-text errors are also supported. */ }
+    try { parsed = JSON.parse(message); } catch { /* Текст ошибки может прийти и в обычном текстовом формате. */ }
     throw new Error(parsed?.error || message || 'Не удалось выполнить действие.');
   }
 }
@@ -232,7 +226,7 @@ async function act(body) {
   }
 }
 
-// Keep direction requests in input order. Only the latest unsent turn matters.
+// Отправляем повороты в порядке ввода. Из ещё не отправленных сохраняем только последний.
 let directionSending = false, nextTurn = null;
 async function steer(direction) {
   if (me()?.status !== 'PLAYING' || busy || view.pending) return;

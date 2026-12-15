@@ -150,7 +150,7 @@ legend { padding: 0 .3rem; color: #abc0d0; font-size: .82rem }
   position: absolute;
   inset: 14.65%;
   background-size: 7px 7px;
-  /* Four corner markers, sharing the rotation of the cross-section. */
+  /* Четыре точки по углам поворачиваются вместе с поперечным сечением. */
   background-repeat: no-repeat;
   --vertex: radial-gradient(circle, #dcf8ff 1.5px, #91dfff99 2.5px, transparent 3.5px);
   background-image: var(--vertex), var(--vertex), var(--vertex), var(--vertex);

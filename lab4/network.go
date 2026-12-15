@@ -11,11 +11,12 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"golang.org/x/net/ipv4"
-	"google.golang.org/protobuf/proto"
 	"lab4/game"
 	pb "lab4/protocol"
 	"lab4/session"
+
+	"golang.org/x/net/ipv4"
+	"google.golang.org/protobuf/proto"
 )
 
 const courseHost = "snakes.ippolitov.me"
@@ -31,7 +32,7 @@ type listing struct {
 }
 
 type network struct {
-	mu                sync.Mutex // Serializes the node, socket replacement and catalog updates.
+	mu                sync.Mutex // Защищает состояние узла, замену сокета и обновление каталога.
 	node              *session.Node
 	socket, multicast *net.UDPConn
 	ifaces            []net.Interface
@@ -44,6 +45,7 @@ type network struct {
 	workers           sync.WaitGroup
 }
 
+// interfaces выбирает поднятые сетевые интерфейсы с IPv4 и поддержкой multicast.
 func interfaces() []net.Interface {
 	all, _ := net.Interfaces()
 	var result []net.Interface
@@ -62,6 +64,8 @@ func interfaces() []net.Interface {
 	return result
 }
 
+// startNetwork открывает игровой сокет, подписывается на multicast и запускает DNS и сетевые
+// таймеры.
 func startNetwork() (*network, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	n := &network{cancel: cancel, games: make(map[string]listing), ifaces: interfaces()}
@@ -70,7 +74,7 @@ func startNetwork() (*network, error) {
 		cancel()
 		return nil, err
 	}
-	// ListenMulticastUDP enables port sharing and joins the first working interface.
+	// ListenMulticastUDP разрешает совместное использование порта и подписывает сокет на группу через первый доступный интерфейс.
 	for i := range n.ifaces {
 		iface := &n.ifaces[i]
 		if n.multicast == nil {
@@ -93,30 +97,43 @@ func startNetwork() (*network, error) {
 	return n, nil
 }
 
+// rotate открывает новый игровой UDP-сокет перед вступлением в сессию, чтобы отделить её пакеты
+// от старых.
 func (n *network) rotate() error {
 	conn, err := net.ListenUDP("udp4", &net.UDPAddr{})
 	if err != nil {
 		return err
 	}
 	if n.socket != nil {
-		n.socket.Close()
+		err := n.socket.Close()
+		if err != nil {
+			return err
+		}
 	}
 	n.socket = conn
 	n.reader(conn, false)
 	return nil
 }
 
+// close останавливает сетевые задачи и закрывает сокеты, чтобы разблокировать чтение.
 func (n *network) close() {
 	n.cancel()
 	n.mu.Lock()
-	n.socket.Close()
+	err := n.socket.Close()
+	if err != nil {
+		return
+	}
 	if n.multicast != nil {
-		n.multicast.Close()
+		err := n.multicast.Close()
+		if err != nil {
+			return
+		}
 	}
 	n.mu.Unlock()
 	n.workers.Wait()
 }
 
+// resolve обновляет IPv4-адрес сервера курса в фоне и повторяет DNS-запрос после ошибки.
 func (n *network) resolve(ctx context.Context) {
 	defer n.workers.Done()
 	for {
@@ -138,10 +155,12 @@ func (n *network) resolve(ctx context.Context) {
 	}
 }
 
-// The destination address of this datagram identifies our endpoint even on
-// a multihomed machine. Before the Join ACK it binds the snapshot to our ID.
+// local возвращает локальный адрес назначения принятого пакета для сверки раннего State с нашим
+// участником.
 func (n *network) local(_ netip.AddrPort) netip.AddrPort { return n.receivedAt }
 
+// reader запускает чтение UDP-сокета в отдельной горутине: проверяет размер и оболочку protobuf
+// перед передачей сообщения в receive.
 func (n *network) reader(conn *net.UDPConn, multicast bool) {
 	n.workers.Add(1)
 	go func() {
@@ -157,7 +176,7 @@ func (n *network) reader(conn *net.UDPConn, multicast bool) {
 				if errors.Is(err, net.ErrClosed) {
 					return
 				}
-				// UDP may report a transient ICMP error or a truncated datagram.
+				// При чтении UDP возможна временная ошибка ICMP или усечение датаграммы.
 				time.Sleep(10 * time.Millisecond)
 				continue
 			}
@@ -186,6 +205,7 @@ func (n *network) reader(conn *net.UDPConn, multicast bool) {
 	}()
 }
 
+// encode сериализует одно сообщение в датаграмму и проверяет лимит в 1200 байт.
 func encode(m *pb.GameMessage) ([]byte, error) {
 	b, err := proto.Marshal(m)
 	if err == nil && len(b) > maxDatagram {
@@ -194,6 +214,8 @@ func encode(m *pb.GameMessage) ([]byte, error) {
 	return b, err
 }
 
+// send отправляет датаграмму адресату; анонс в multicast-группу отправляется через каждый
+// подходящий интерфейс.
 func (n *network) send(to netip.AddrPort, m *pb.GameMessage) {
 	b, err := encode(m)
 	if err != nil {
@@ -211,6 +233,9 @@ func (n *network) send(to netip.AddrPort, m *pb.GameMessage) {
 		_, _ = n.socket.WriteToUDPAddrPort(b, to)
 	}
 }
+
+// checkSend завершает сессию, если исходящее сообщение не удалось закодировать в пределах
+// лимита.
 func (n *network) checkSend() {
 	if n.sendError != nil {
 		n.node.Abort(n.sendError.Error())
@@ -218,18 +243,22 @@ func (n *network) checkSend() {
 	}
 }
 
-// One local UDP socket can announce through several interfaces. Keep its port
-// in the catalog key and keep the actual reachable address in listing.addr.
+// catalogID строит ключ игры по имени и адресу ведущего. Для адресов этого компьютера одного
+// порта достаточно, чтобы объединить анонсы разных интерфейсов.
 func (n *network) catalogID(addr netip.AddrPort, name string) string {
 	if addr.IsValid() && addr != n.course && n.localAddress(addr.Addr()) {
 		return fmt.Sprintf("local:%d/%s", addr.Port(), name)
 	}
 	return addr.String() + "/" + name
 }
+
+// validName проверяет непустое UTF-8 имя и его длину в байтах.
 func validName(name string, limit int) bool {
 	return len(name) > 0 && len(name) <= limit && utf8.ValidString(name)
 }
 
+// receive обновляет каталог по Announcement, отвечает на Discover и передаёт игровые сообщения
+// узлу сессии.
 func (n *network) receive(from netip.AddrPort, m *pb.GameMessage, multicast bool) {
 	if a := m.GetAnnouncement(); a != nil {
 		if multicast && len(a.Games) != 1 {
@@ -267,6 +296,8 @@ func (n *network) receive(from netip.AddrPort, m *pb.GameMessage, multicast bool
 		n.node.Handle(from, m)
 	}
 }
+
+// announce отправляет адресату объявление игры, если этот узел сейчас её ведёт.
 func (n *network) announce(addr netip.AddrPort) {
 	if a := n.node.Advert(); a != nil {
 		m := n.node.Envelope()
@@ -278,6 +309,8 @@ func (n *network) announce(addr netip.AddrPort) {
 	}
 }
 
+// run обслуживает таймеры сессии, периодическую рассылку анонсов, опрос сервера курса и удаление
+// устаревших записей каталога.
 func (n *network) run(ctx context.Context) {
 	defer n.workers.Done()
 	ticker := time.NewTicker(15 * time.Millisecond)
@@ -312,6 +345,7 @@ func (n *network) run(ctx context.Context) {
 	}
 }
 
+// localAddress определяет, принадлежит ли IPv4-адрес этому компьютеру.
 func (n *network) localAddress(a netip.Addr) bool {
 	if a.IsLoopback() {
 		return true

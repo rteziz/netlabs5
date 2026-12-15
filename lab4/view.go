@@ -12,6 +12,8 @@ import (
 
 type fields = map[string]any
 
+// view собирает данные для браузера: каталог игр, клетки поля, участников и состояние
+// подключения.
 func (n *network) view() fields {
 	node := n.node
 	master := node.Master

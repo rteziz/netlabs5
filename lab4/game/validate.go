@@ -9,6 +9,7 @@ import (
 	p "lab4/protocol"
 )
 
+// ValidateConfig проверяет размеры поля, запас еды и интервал ходов по ограничениям протокола.
 func ValidateConfig(c *p.GameConfig) error {
 	if c == nil || c.GetWidth() < 10 || c.GetWidth() > 100 || c.GetHeight() < 10 || c.GetHeight() > 100 {
 		return errors.New("ширина и высота поля должны быть от 10 до 100")
@@ -22,6 +23,7 @@ func ValidateConfig(c *p.GameConfig) error {
 	return nil
 }
 
+// endpoint разбирает числовой IPv4-адрес и проверяет диапазон UDP-порта участника.
 func endpoint(ip string, port int32) (netip.AddrPort, bool) {
 	addr, err := netip.ParseAddr(ip)
 	if err != nil || !addr.Is4() || port <= 0 || port > 65535 {
@@ -30,22 +32,29 @@ func endpoint(ip string, port int32) (netip.AddrPort, bool) {
 	return netip.AddrPortFrom(addr, uint16(port)), true
 }
 
+// validName проверяет имя игрока: от 1 до 24 байт корректного UTF-8.
 func validName(s string) bool { return len(s) > 0 && len(s) <= 24 && utf8.ValidString(s) }
+// validStatus допускает только игру со змейкой или просмотр.
 func validStatus(s p.PlayerStatus) bool {
 	return s == p.PlayerStatus_PLAYING || s == p.PlayerStatus_VIEWING
 }
+// validType проверяет тип участника: человек или робот.
 func validType(t p.PlayerType) bool { return t == p.PlayerType_HUMAN || t == p.PlayerType_ROBOT }
 
+// ValidatePlayers проверяет состав участников и адреса, необходимые для продолжения игры при
+// смене ведущего.
 func ValidatePlayers(list *p.GamePlayers) error {
 	return validatePlayers(list, false)
 }
 
-// Course listings can omit peer addresses. Joining uses the catalog sender;
-// the complete peer topology is validated separately on incoming State.
+// ValidateCatalogPlayers проверяет состав из каталога курса, где адреса участников могут быть
+// пропущены.
 func ValidateCatalogPlayers(list *p.GamePlayers) error {
 	return validatePlayers(list, true)
 }
 
+// validatePlayers проверяет ID, роли, статусы и адреса с учётом полноты описания в снимке или
+// каталоге.
 func validatePlayers(list *p.GamePlayers, catalog bool) error {
 	players := list.GetPlayers()
 	if len(players) < 1 || len(players) > 6 {
@@ -93,6 +102,8 @@ func validatePlayers(list *p.GamePlayers, catalog bool) error {
 	return nil
 }
 
+// ValidateState сверяет снимок с конфигурацией: проверяет участников, владельцев и тела змей,
+// счётчики и размещение еды.
 func ValidateState(c *p.GameConfig, s *p.GameState) error {
 	if err := ValidateConfig(c); err != nil {
 		return err

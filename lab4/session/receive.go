@@ -5,13 +5,14 @@ import (
 	"net/netip"
 	"unicode/utf8"
 
-	"google.golang.org/protobuf/proto"
 	"lab4/game"
 	p "lab4/protocol"
+
+	"google.golang.org/protobuf/proto"
 )
 
-// ACKs have a separate number space. Only a successfully authorized request
-// enters the receive window, including requests rejected with a protocol Error.
+// Handle проверяет входящее сообщение и полномочия отправителя. ACK сопоставляется с исходящим
+// запросом, а на повтор запроса возвращается сохранённый ответ.
 func (n *Node) Handle(from netip.AddrPort, m *p.GameMessage) {
 	if n.Phase == "" || n.Phase == "recovering" || m.GetProtocolVersion() != 2 || m.GetMsgSeq() < 0 || m.GetGameName() != n.Name {
 		return
@@ -50,7 +51,7 @@ func (n *Node) Handle(from netip.AddrPort, m *p.GameMessage) {
 		return
 	}
 	if from != n.Master {
-		// A successor can introduce itself before the old master's timeout.
+		// Заместитель может объявить о смене роли до истечения таймаута прежнего ведущего.
 		d := rolePlayer(n.State, p.NodeRole_DEPUTY)
 		if d == nil || d.GetId() == n.ID || endpoint(d) != from || m.GetSenderId() != d.GetId() || m.GetReceiverId() != n.ID {
 			return
@@ -84,7 +85,20 @@ func (n *Node) Handle(from netip.AddrPort, m *p.GameMessage) {
 			return
 		}
 		if n.ID == 0 {
-			if n.local == nil || endpoint(own) != n.local(from) {
+			if n.Phase != "joining" || n.join == nil || own.GetName() != n.join.GetJoin().GetPlayerName() {
+				return
+			}
+			// За NAT ведущий видит внешний адрес. Если локальный адрес есть в составе,
+			// он должен принадлежать именно получателю этого снимка.
+			if n.local != nil {
+				local := n.local(from)
+				for _, pl := range st.GetPlayers().GetPlayers() {
+					if local.IsValid() && endpoint(pl) == local && pl != own {
+						return
+					}
+				}
+			}
+			if n.buffered != nil && endpoint(player(n.buffered, own.GetId())) != endpoint(own) {
 				return
 			}
 			if n.provisionalID != 0 && n.provisionalID != own.GetId() {
@@ -137,6 +151,8 @@ func (n *Node) Handle(from netip.AddrPort, m *p.GameMessage) {
 		}
 	}
 }
+
+// validChange проверяет сочетание ролей и номер состояния в уведомлении о смене роли.
 func validChange(c *p.GameMessage_NodeRoleChangeMsg) bool {
 	if c.GetStateOrder() < 0 || c.SenderRole == nil && c.ReceiverRole == nil {
 		return false
@@ -151,6 +167,8 @@ func validChange(c *p.GameMessage_NodeRoleChangeMsg) bool {
 	}
 	return c.ReceiverRole == nil || c.GetReceiverRole() != p.NodeRole_MASTER
 }
+
+// kind различает типы запросов при проверке дубликата с уже известным msg_seq.
 func kind(m *p.GameMessage) int {
 	switch m.Type.(type) {
 	case *p.GameMessage_Join:
@@ -172,10 +190,13 @@ func kind(m *p.GameMessage) int {
 	}
 	return 0
 }
+
+// remember сохраняет ответ на запрос и освобождает записи, выпавшие из окна последних 1024
+// номеров.
 func (s *peer) remember(req, response *p.GameMessage) {
 	seq := req.GetMsgSeq()
 	if seq > s.high {
-		// In the usual consecutive case only one slot leaves the window.
+		// Если номера идут подряд, за границу окна выходит только одна запись.
 		if s.high >= 0 && seq-s.high < windowSize {
 			for old := s.high - windowSize + 1; old <= seq-windowSize; old++ {
 				delete(s.replies, old)
@@ -187,6 +208,8 @@ func (s *peer) remember(req, response *p.GameMessage) {
 	}
 	s.replies[seq] = receipt{req.GetSenderId(), req.GetReceiverId(), kind(req), response}
 }
+
+// reply подтверждает запрос его исходным номером и запоминает ACK для возможного повтора.
 func (n *Node) reply(addr netip.AddrPort, s *peer, req *p.GameMessage, fromID, toID int32) {
 	ack := &p.GameMessage{MsgSeq: proto.Int64(req.GetMsgSeq()), GameName: proto.String(n.Name), ProtocolVersion: proto.Uint32(2), Type: &p.GameMessage_Ack{Ack: &p.GameMessage_AckMsg{}}}
 	if fromID > 0 {
@@ -199,6 +222,8 @@ func (n *Node) reply(addr netip.AddrPort, s *peer, req *p.GameMessage, fromID, t
 	s.seen = n.now()
 	n.write(addr, ack)
 }
+
+// reject формирует Error со ссылкой на отвергнутый запрос и ожидает ACK самой ошибки.
 func (n *Node) reject(addr netip.AddrPort, s *peer, req *p.GameMessage, description string) {
 	if len(s.pending) >= queueLimit {
 		return
@@ -212,6 +237,9 @@ func (n *Node) reject(addr netip.AddrPort, s *peer, req *p.GameMessage, descript
 	s.seen = n.now()
 	n.track(addr, m)
 }
+
+// acceptJoin допускает нового участника или возвращает уже выданный ID при повторном входе с
+// того же адреса.
 func (n *Node) acceptJoin(from netip.AddrPort, m *p.GameMessage) {
 	j := m.GetJoin()
 	if j.GetGameName() != n.Name || m.SenderId != nil || (m.ReceiverId != nil && m.GetReceiverId() != n.ID) || !validName(j.GetPlayerName(), 24) || !validStatus(j.GetRequestedStatus()) || j.GetPlayerType() != p.PlayerType_HUMAN && j.GetPlayerType() != p.PlayerType_ROBOT {
@@ -243,6 +271,8 @@ func (n *Node) acceptJoin(from netip.AddrPort, m *p.GameMessage) {
 	n.reply(from, s, m, n.ID, id)
 	n.publish(oldDeputy, false)
 }
+
+// masterRequest применяет команды зарегистрированного участника на ведущем и отправляет ответ.
 func (n *Node) masterRequest(from netip.AddrPort, s *peer, m *p.GameMessage) {
 	switch {
 	case m.GetPing() != nil:
@@ -266,7 +296,7 @@ func (n *Node) masterRequest(from netip.AddrPort, s *peer, m *p.GameMessage) {
 			n.reply(from, s, m, n.ID, s.id)
 			return
 		}
-		// A rejected operation still supersedes older requests.
+		// Даже после отказа в смене статуса более ранние запросы уже устарели.
 		order := n.engine.State.GetStateOrder()
 		if len(s.pending) >= queueLimit {
 			return
@@ -290,6 +320,9 @@ func (n *Node) masterRequest(from netip.AddrPort, s *peer, m *p.GameMessage) {
 		n.remove(from, s)
 	}
 }
+
+// handleAck снимает подтверждённое сообщение с повторов и продолжает операцию, ожидавшую ACK,
+// например вступление или передачу роли.
 func (n *Node) handleAck(from netip.AddrPort, s *peer, m *p.GameMessage) {
 	q := s.pending[m.GetMsgSeq()]
 	if q == nil {
@@ -332,11 +365,17 @@ func (n *Node) handleAck(from netip.AddrPort, s *peer, m *p.GameMessage) {
 				return
 			}
 			ch.Type = &p.GameMessage_NodeRoleChange{NodeRoleChange: &p.GameMessage_NodeRoleChangeMsg{StateOrder: proto.Int32(n.State.GetStateOrder() + 1), SenderRole: p.NodeRole_NORMAL.Enum(), ReceiverRole: p.NodeRole_MASTER.Enum()}}
+			if !n.track(from, ch) {
+				n.Abort("Не удалось передать управление заместителю")
+				return
+			}
 			n.transferSeq = ch.GetMsgSeq()
-			n.track(from, ch)
 		}
 	}
 }
+
+// clientError подтверждает ошибку ведущего и по request_seq находит запрос, которому она
+// относится.
 func (n *Node) clientError(from netip.AddrPort, s *peer, m *p.GameMessage) {
 	e := m.GetError()
 	if len(e.GetErrorMessage()) > 128 || !utf8.ValidString(e.GetErrorMessage()) || e.GetRequestSeq() < 0 {
